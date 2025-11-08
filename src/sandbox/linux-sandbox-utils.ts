@@ -10,6 +10,7 @@ import {
   generateProxyEnvVars,
   normalizePathForSandbox,
   getMandatoryDenyWithinAllow,
+  containsGlobChars,
 } from './sandbox-utils.js'
 import type {
   FsReadRestrictionConfig,
@@ -21,6 +22,7 @@ import {
   getPreGeneratedBpfPath,
   getApplySeccompBinaryPath,
 } from './generate-seccomp-filter.js'
+import { ripGrep } from '../utils/ripgrep.js'
 
 export interface LinuxNetworkBridgeContext {
   httpSocketPath: string
@@ -50,6 +52,147 @@ export interface LinuxSandboxParams {
 // Track generated seccomp filters for cleanup on process exit
 const generatedSeccompFilters: Set<string> = new Set()
 let exitHandlerRegistered = false
+
+/**
+ * Expand a glob pattern to concrete file/directory paths using ripgrep
+ *
+ * @param globPattern - Glob pattern (e.g., '/tmp/**/*.txt', '~/src/*.js')
+ * @param ripgrepConfig - Ripgrep configuration (command and optional args)
+ * @returns Array of absolute paths matching the pattern
+ */
+async function expandGlobPattern(
+  globPattern: string,
+  ripgrepConfig: { command: string; args?: string[] } = { command: 'rg' },
+): Promise<string[]> {
+  try {
+    // First normalize the pattern to expand ~ and resolve relative paths
+    const normalizedPattern = normalizePathForSandbox(globPattern)
+
+    // Extract the base directory (non-glob prefix) for searching
+    // Find the first glob character position
+    const globCharMatch = normalizedPattern.match(/[*?[\]]/)
+    if (!globCharMatch) {
+      // No glob characters - shouldn't happen, but handle gracefully
+      return []
+    }
+
+    const firstGlobPos = globCharMatch.index!
+    const staticPrefix = normalizedPattern.slice(0, firstGlobPos)
+
+    // Determine the base directory to search from
+    let baseDir: string
+    let relativePattern: string
+
+    if (staticPrefix === '' || staticPrefix === '/') {
+      // Pattern starts with glob (e.g., '*.txt' or '/**/*.txt')
+      baseDir = '/'
+      relativePattern = normalizedPattern.slice(1) // Remove leading /
+    } else {
+      // Extract directory from static prefix
+      // If prefix ends with /, remove it; otherwise get the directory
+      const prefixDir = staticPrefix.endsWith('/')
+        ? staticPrefix.slice(0, -1)
+        : staticPrefix.split('/').slice(0, -1).join('/')
+
+      baseDir = prefixDir || '/'
+
+      // Get the pattern relative to baseDir
+      relativePattern = normalizedPattern.slice(baseDir.length)
+      if (relativePattern.startsWith('/')) {
+        relativePattern = relativePattern.slice(1)
+      }
+    }
+
+    // Check if base directory exists
+    if (!fs.existsSync(baseDir)) {
+      logForDebugging(
+        `[Sandbox Linux] Base directory does not exist for glob pattern: ${baseDir}`,
+      )
+      return []
+    }
+
+    logForDebugging(
+      `[Sandbox Linux] Expanding glob pattern: ${globPattern} (normalized: ${normalizedPattern}, base: ${baseDir}, pattern: ${relativePattern})`,
+    )
+
+    // Use ripgrep to find files matching the glob pattern
+    // --files: List files (don't search content)
+    // --hidden: Include hidden files/directories
+    // --no-follow: Don't follow symlinks (security consideration)
+    // --glob <pattern>: Include files matching this pattern
+    // -g '!**/node_modules/**': Exclude node_modules for performance
+    const abortController = new AbortController()
+    const matches = await ripGrep(
+      [
+        '--files',
+        '--hidden',
+        '--no-follow',
+        '--glob',
+        relativePattern,
+        '-g',
+        '!**/node_modules/**',
+      ],
+      baseDir,
+      abortController.signal,
+      ripgrepConfig,
+    )
+
+    // Convert relative paths to absolute paths
+    const absolutePaths = matches.map(match => {
+      // ripgrep returns paths relative to baseDir
+      const absolutePath = match.startsWith('/')
+        ? match
+        : join(baseDir, match)
+      return absolutePath
+    })
+
+    if (absolutePaths.length > 1000) {
+      logForDebugging(
+        `[Sandbox Linux] Warning: Glob pattern matched ${absolutePaths.length} files, which may impact performance: ${globPattern}`,
+        { level: 'warn' },
+      )
+    }
+
+    logForDebugging(
+      `[Sandbox Linux] Glob pattern ${globPattern} matched ${absolutePaths.length} files`,
+    )
+
+    return absolutePaths
+  } catch (error) {
+    logForDebugging(
+      `[Sandbox Linux] Failed to expand glob pattern ${globPattern}: ${error}`,
+      { level: 'warn' },
+    )
+    return []
+  }
+}
+
+/**
+ * Expand a path pattern (glob or literal) to concrete file/directory paths
+ *
+ * @param pathPattern - Path pattern (can be literal or glob)
+ * @param ripgrepConfig - Ripgrep configuration (command and optional args)
+ * @returns Array of absolute paths (single path for literals, multiple for globs)
+ */
+async function expandPathPattern(
+  pathPattern: string,
+  ripgrepConfig: { command: string; args?: string[] } = { command: 'rg' },
+): Promise<string[]> {
+  // Check if pattern contains glob characters
+  if (containsGlobChars(pathPattern)) {
+    // Expand glob pattern using ripgrep
+    return await expandGlobPattern(pathPattern, ripgrepConfig)
+  } else {
+    // Literal path - normalize and check existence
+    const normalizedPath = normalizePathForSandbox(pathPattern)
+
+    if (!fs.existsSync(normalizedPath)) {
+      return []
+    }
+
+    return [normalizedPath]
+  }
+}
 
 /**
  * Register cleanup handler for generated seccomp filters
@@ -337,29 +480,25 @@ async function generateFilesystemArgs(
     // Collect normalized allowed write paths for later checking
     const allowedWritePaths: string[] = []
 
-    // Allow writes to specific paths
+    // Allow writes to specific paths (supports glob patterns)
     for (const pathPattern of writeConfig.allowOnly || []) {
-      const normalizedPath = normalizePathForSandbox(pathPattern)
-
       logForDebugging(
-        `[Sandbox Linux] Processing write path: ${pathPattern} -> ${normalizedPath}`,
+        `[Sandbox Linux] Processing write path pattern: ${pathPattern}`,
       )
 
-      // Skip /dev/* paths since --dev /dev already handles them
-      if (normalizedPath.startsWith('/dev/')) {
-        logForDebugging(`[Sandbox Linux] Skipping /dev path: ${normalizedPath}`)
-        continue
-      }
+      // Expand glob pattern or normalize literal path
+      const matchedPaths = await expandPathPattern(pathPattern, ripgrepConfig)
 
-      if (!fs.existsSync(normalizedPath)) {
-        logForDebugging(
-          `[Sandbox Linux] Skipping non-existent write path: ${normalizedPath}`,
-        )
-        continue
-      }
+      for (const normalizedPath of matchedPaths) {
+        // Skip /dev/* paths since --dev /dev already handles them
+        if (normalizedPath.startsWith('/dev/')) {
+          logForDebugging(`[Sandbox Linux] Skipping /dev path: ${normalizedPath}`)
+          continue
+        }
 
-      args.push('--bind', normalizedPath, normalizedPath)
-      allowedWritePaths.push(normalizedPath)
+        args.push('--bind', normalizedPath, normalizedPath)
+        allowedWritePaths.push(normalizedPath)
+      }
     }
 
     // Deny writes within allowed paths (user-specified + mandatory denies)
@@ -369,35 +508,30 @@ async function generateFilesystemArgs(
     ]
 
     for (const pathPattern of denyPaths) {
-      const normalizedPath = normalizePathForSandbox(pathPattern)
+      // Expand glob pattern or normalize literal path
+      const matchedPaths = await expandPathPattern(pathPattern, ripgrepConfig)
 
-      // Skip /dev/* paths since --dev /dev already handles them
-      if (normalizedPath.startsWith('/dev/')) {
-        continue
-      }
+      for (const normalizedPath of matchedPaths) {
+        // Skip /dev/* paths since --dev /dev already handles them
+        if (normalizedPath.startsWith('/dev/')) {
+          continue
+        }
 
-      // Skip non-existent paths
-      if (!fs.existsSync(normalizedPath)) {
-        logForDebugging(
-          `[Sandbox Linux] Skipping non-existent deny path: ${normalizedPath}`,
+        // Only add deny binding if this path is within an allowed write path
+        // Otherwise it's already read-only from the initial --ro-bind / /
+        const isWithinAllowedPath = allowedWritePaths.some(
+          allowedPath =>
+            normalizedPath.startsWith(allowedPath + '/') ||
+            normalizedPath === allowedPath,
         )
-        continue
-      }
 
-      // Only add deny binding if this path is within an allowed write path
-      // Otherwise it's already read-only from the initial --ro-bind / /
-      const isWithinAllowedPath = allowedWritePaths.some(
-        allowedPath =>
-          normalizedPath.startsWith(allowedPath + '/') ||
-          normalizedPath === allowedPath,
-      )
-
-      if (isWithinAllowedPath) {
-        args.push('--ro-bind', normalizedPath, normalizedPath)
-      } else {
-        logForDebugging(
-          `[Sandbox Linux] Skipping deny path not within allowed paths: ${normalizedPath}`,
-        )
+        if (isWithinAllowedPath) {
+          args.push('--ro-bind', normalizedPath, normalizedPath)
+        } else {
+          logForDebugging(
+            `[Sandbox Linux] Skipping deny path not within allowed paths: ${normalizedPath}`,
+          )
+        }
       }
     }
   } else {
@@ -416,20 +550,17 @@ async function generateFilesystemArgs(
   }
 
   for (const pathPattern of readDenyPaths) {
-    const normalizedPath = normalizePathForSandbox(pathPattern)
-    if (!fs.existsSync(normalizedPath)) {
-      logForDebugging(
-        `[Sandbox Linux] Skipping non-existent read deny path: ${normalizedPath}`,
-      )
-      continue
-    }
+    // Expand glob pattern or normalize literal path
+    const matchedPaths = await expandPathPattern(pathPattern, ripgrepConfig)
 
-    const readDenyStat = fs.statSync(normalizedPath)
-    if (readDenyStat.isDirectory()) {
-      args.push('--tmpfs', normalizedPath)
-    } else {
-      // For files, bind /dev/null instead of tmpfs
-      args.push('--ro-bind', '/dev/null', normalizedPath)
+    for (const normalizedPath of matchedPaths) {
+      const readDenyStat = fs.statSync(normalizedPath)
+      if (readDenyStat.isDirectory()) {
+        args.push('--tmpfs', normalizedPath)
+      } else {
+        // For files, bind /dev/null instead of tmpfs
+        args.push('--ro-bind', '/dev/null', normalizedPath)
+      }
     }
   }
 
@@ -675,7 +806,8 @@ export async function wrapCommandWithSandboxLinux(
     logForDebugging(
       `[Sandbox Linux] Wrapped command with bwrap (${restrictions.join(', ')} restrictions)`,
     )
-
+    logForDebugging(`[Sandbox Linux] Full bwrap command: ${wrappedCommand}`)
+    
     return wrappedCommand
   } catch (error) {
     // Clean up seccomp filter on error

@@ -349,16 +349,10 @@ function getFsReadConfig(): FsReadRestrictionConfig {
     return { denyOnly: [] }
   }
 
-  // Filter out glob patterns on Linux
-  const denyPaths = config.filesystem.denyRead
-    .map(path => removeTrailingGlobSuffix(path))
-    .filter(path => {
-      if (getPlatform() === 'linux' && containsGlobChars(path)) {
-        logForDebugging(`Skipping glob pattern on Linux: ${path}`)
-        return false
-      }
-      return true
-    })
+  // Process deny paths (supports glob patterns on both macOS and Linux)
+  const denyPaths = config.filesystem.denyRead.map(path =>
+    removeTrailingGlobSuffix(path),
+  )
 
   return {
     denyOnly: denyPaths,
@@ -370,27 +364,15 @@ function getFsWriteConfig(): FsWriteRestrictionConfig {
     return { allowOnly: getDefaultWritePaths(), denyWithinAllow: [] }
   }
 
-  // Filter out glob patterns on Linux for allowWrite
-  const allowPaths = config.filesystem.allowWrite
-    .map(path => removeTrailingGlobSuffix(path))
-    .filter(path => {
-      if (getPlatform() === 'linux' && containsGlobChars(path)) {
-        logForDebugging(`Skipping glob pattern on Linux: ${path}`)
-        return false
-      }
-      return true
-    })
+  // Process allow paths (supports glob patterns on both macOS and Linux)
+  const allowPaths = config.filesystem.allowWrite.map(path =>
+    removeTrailingGlobSuffix(path),
+  )
 
-  // Filter out glob patterns on Linux for denyWrite
-  const denyPaths = config.filesystem.denyWrite
-    .map(path => removeTrailingGlobSuffix(path))
-    .filter(path => {
-      if (getPlatform() === 'linux' && containsGlobChars(path)) {
-        logForDebugging(`Skipping glob pattern on Linux: ${path}`)
-        return false
-      }
-      return true
-    })
+  // Process deny paths (supports glob patterns on both macOS and Linux)
+  const denyPaths = config.filesystem.denyWrite.map(path =>
+    removeTrailingGlobSuffix(path),
+  )
 
   // Build allowOnly list: default paths + configured allow paths
   const allowOnly = [...getDefaultWritePaths(), ...allowPaths]
